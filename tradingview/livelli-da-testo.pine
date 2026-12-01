@@ -1,0 +1,299 @@
+//@version=6
+indicator("Livelli da testo (sessione NY)", shorttitle = "Livelli testo", overlay = true, max_boxes_count = 100, max_lines_count = 100, max_labels_count = 200)
+
+// Incolla nelle impostazioni il messaggio (in inglese) con i livelli della giornata.
+// Lo script trova i range scritti come "27090-120" o "27090-27120", li disegna come
+// rettangoli sulla sessione di New York e scrive accanto i numeri per esteso.
+// I livelli ripetuti nel testo vengono disegnati una sola volta.
+
+// ───────────────────────── Impostazioni ─────────────────────────
+string G_MSG = "Messaggio"
+string G_SES = "Sessione"
+string G_COL = "Colori"
+string G_KEY = "Parole chiave (inizio parola, separate da virgola)"
+string G_LAB = "Scritte"
+string G_ALR = "Avvisi"
+
+string msgInput = input.text_area("", "Messaggio con i livelli", tooltip = "Incolla qui il messaggio intero. I range come 27090-120 diventano 27090 - 27120; i livelli ripetuti vengono disegnati una sola volta.", group = G_MSG)
+int minDigits = input.int(4, "Cifre minime di un livello", minval = 1, maxval = 8, tooltip = "I numeri con meno cifre vengono ignorati (orari, percentuali, ecc.).", group = G_MSG)
+bool drawSingles = input.bool(true, "Prezzi singoli come linee", tooltip = "Un prezzo isolato (non un range) viene disegnato come linea orizzontale.", group = G_MSG)
+float maxDistPct = input.float(15.0, "Distanza massima dal prezzo (%)", minval = 0.0, step = 1.0, tooltip = "I livelli più lontani di così dal prezzo attuale vengono scartati (per esempio un anno come 2026 letto come prezzo). 0 = nessun filtro.", group = G_MSG)
+
+string sessInput = input.session("0930-1600", "Orario della sessione", group = G_SES)
+string tzInput = input.string("America/New_York", "Fuso orario", group = G_SES)
+
+color buyCol = input.color(#089981, "Buyside", group = G_COL)
+color sellCol = input.color(#f23645, "Sellside", group = G_COL)
+color tgtCol = input.color(#2962ff, "Target", group = G_COL)
+color neuCol = input.color(#787b86, "Senza ruolo", group = G_COL)
+int fillTransp = input.int(85, "Trasparenza del riempimento", minval = 0, maxval = 100, group = G_COL)
+
+string buyKwInput = input.string("buy,long,bull", "Buyside", group = G_KEY)
+string sellKwInput = input.string("sell,short,bear", "Sellside", group = G_KEY)
+string tgtKwInput = input.string("target", "Target", group = G_KEY)
+
+string sizeInput = input.string("Normale", "Dimensione", options = ["Piccola", "Normale", "Grande"], group = G_LAB)
+bool showRole = input.bool(false, "Aggiungi il ruolo (Buyside / Sellside / Target)", group = G_LAB)
+
+bool alertsOn = input.bool(true, "Avvisa quando il prezzo entra in un livello", tooltip = "Per attivarlo crea un alert su questo indicatore e come condizione scegli 'Any alert() function call' (qualsiasi chiamata alla funzione alert()).", group = G_ALR)
+bool alertSessOnly = input.bool(true, "Solo durante la sessione", group = G_ALR)
+
+string labSize = sizeInput == "Piccola" ? size.small : sizeInput == "Grande" ? size.large : size.normal
+
+int sesStartH = int(str.tonumber(str.substring(sessInput, 0, 2)))
+int sesStartM = int(str.tonumber(str.substring(sessInput, 2, 4)))
+int sesEndH = int(str.tonumber(str.substring(sessInput, 5, 7)))
+int sesEndM = int(str.tonumber(str.substring(sessInput, 7, 9)))
+
+var array<string> buyKw = str.split(str.replace_all(str.lower(buyKwInput), " ", ""), ",")
+var array<string> sellKw = str.split(str.replace_all(str.lower(sellKwInput), " ", ""), ",")
+var array<string> tgtKw = str.split(str.replace_all(str.lower(tgtKwInput), " ", ""), ",")
+
+// ───────────────────────── Lettura del testo ─────────────────────────
+charAt(string src, int len, int idx) =>
+    string r = ""
+    if idx >= 0 and idx < len
+        r := str.substring(src, idx, idx + 1)
+    r
+
+isDigit(string ch) =>
+    str.length(ch) == 1 and str.contains("0123456789", ch)
+
+// Fine frase: le parole oltre questo punto non descrivono il livello
+isStop(string ch) =>
+    str.length(ch) == 1 and str.contains(".!?;\n", ch)
+
+// Salta spazi e simboli di formattazione (** e __)
+skipInline(string src, int len, int begin) =>
+    int pos = begin
+    while pos < len and str.contains(" *_", charAt(src, len, pos))
+        pos += 1
+    pos
+
+// Legge il numero che inizia in `begin`: [valore, cifre della parte intera, posizione dopo il numero]
+readNumber(string src, int len, int begin) =>
+    int pos = begin
+    string digits = ""
+    int intLen = 0
+    bool more = true
+    while more and pos < len
+        string ch = charAt(src, len, pos)
+        if isDigit(ch)
+            digits := digits + ch
+            intLen += 1
+            pos += 1
+        else if ch == "," and intLen <= 3 and isDigit(charAt(src, len, pos + 1)) and isDigit(charAt(src, len, pos + 2)) and isDigit(charAt(src, len, pos + 3)) and not isDigit(charAt(src, len, pos + 4))
+            pos += 1
+        else
+            more := false
+    if charAt(src, len, pos) == "." and isDigit(charAt(src, len, pos + 1))
+        digits := digits + "."
+        pos += 1
+        while isDigit(charAt(src, len, pos))
+            digits := digits + charAt(src, len, pos)
+            pos += 1
+    [str.tonumber(digits), intLen, pos]
+
+// 0 = senza ruolo, 1 = buyside, 2 = sellside, 3 = target
+roleOfWord(string w) =>
+    int r = 0
+    if str.length(w) > 0
+        for kw in tgtKw
+            if str.length(kw) > 0 and str.startswith(w, kw)
+                r := 3
+        if r == 0
+            for kw in buyKw
+                if str.length(kw) > 0 and str.startswith(w, kw)
+                    r := 1
+        if r == 0
+            for kw in sellKw
+                if str.length(kw) > 0 and str.startswith(w, kw)
+                    r := 2
+    r
+
+// Ruolo dell'ultima parola chiave del pezzo di testo (la più vicina al livello che segue)
+lastRole(string piece) =>
+    int r = 0
+    array<string> words = str.split(piece, " ")
+    int k = array.size(words) - 1
+    while k >= 0 and r == 0
+        r := roleOfWord(array.get(words, k))
+        k -= 1
+    r
+
+// Ruolo della prima parola chiave del pezzo di testo e posizione subito dopo quella parola
+firstRole(string piece) =>
+    int r = 0
+    int off = 0
+    array<string> words = str.split(piece, " ")
+    for wd in words
+        if r == 0
+            r := roleOfWord(wd)
+            off += str.length(wd) + 1
+    [r, off]
+
+var array<float> lvLo = array.new<float>()
+var array<float> lvHi = array.new<float>()
+var array<int> lvRole = array.new<int>()
+
+if barstate.isfirst
+    string txt = str.lower(msgInput)
+    txt := str.replace_all(txt, "–", "-")
+    txt := str.replace_all(txt, "—", "-")
+    txt := str.replace_all(txt, "−", "-")
+    // Copia con la punteggiatura sostituita da spazi (stessa lunghezza), usata per cercare le parole chiave
+    string ctx = str.replace_all(txt, "*", " ")
+    ctx := str.replace_all(ctx, "_", " ")
+    ctx := str.replace_all(ctx, "(", " ")
+    ctx := str.replace_all(ctx, ")", " ")
+    ctx := str.replace_all(ctx, ",", " ")
+    ctx := str.replace_all(ctx, ":", " ")
+    ctx := str.replace_all(ctx, "\n", " ")
+    int len = str.length(txt)
+    int i = 0
+    int ctxStart = 0
+    while i < len
+        if isDigit(charAt(txt, len, i))
+            int aStart = i
+            [aVal, aLen, aStop] = readNumber(txt, len, i)
+            int tokStop = aStop
+            bool isRange = false
+            float bVal = na
+            int bLen = 0
+            int j = skipInline(txt, len, aStop)
+            if charAt(txt, len, j) == "-"
+                while charAt(txt, len, j) == "-"
+                    j += 1
+                j := skipInline(txt, len, j)
+                if isDigit(charAt(txt, len, j))
+                    [v2, l2, stop2] = readNumber(txt, len, j)
+                    if l2 >= 2
+                        bVal := v2
+                        bLen := l2
+                        tokStop := stop2
+                        isRange := true
+            bool valid = aLen >= minDigits and (isRange or drawSingles)
+            if valid
+                float lo = aVal
+                float hi = aVal
+                if isRange
+                    hi := bVal
+                    // Forma abbreviata: 27090-120 = 27090 - 27120, 26990-020 = 26990 - 27020
+                    if bLen < aLen
+                        float unit = math.pow(10, bLen)
+                        hi := math.floor(aVal / unit) * unit + bVal
+                        if hi < lo
+                            hi += unit
+                    if hi < lo
+                        float swp = lo
+                        lo := hi
+                        hi := swp
+                int role = 0
+                int consumed = tokStop
+                // 1) Ruolo tra parentesi subito dopo il livello: "27090-120 (buyside)"
+                int p = skipInline(txt, len, tokStop)
+                if charAt(txt, len, p) == "("
+                    int q = p + 1
+                    while q < len and q < p + 40 and charAt(txt, len, q) != ")"
+                        q += 1
+                    if charAt(txt, len, q) == ")"
+                        role := lastRole(str.substring(ctx, p + 1, q))
+                        if role != 0
+                            consumed := q + 1
+                // 2) Parola chiave più vicina prima del livello, nella stessa frase
+                if role == 0
+                    int w0 = ctxStart
+                    int b = aStart - 1
+                    bool foundStop = false
+                    while b >= ctxStart and not foundStop
+                        if isStop(charAt(txt, len, b))
+                            w0 := b + 1
+                            foundStop := true
+                        b -= 1
+                    if aStart > w0
+                        role := lastRole(str.substring(ctx, w0, aStart))
+                // 3) Prima parola chiave dopo il livello, fino a fine frase o al numero successivo
+                if role == 0
+                    int e = tokStop
+                    while e < len and e < tokStop + 80 and not isStop(charAt(txt, len, e)) and not isDigit(charAt(txt, len, e))
+                        e += 1
+                    if e > tokStop
+                        [r3, off3] = firstRole(str.substring(ctx, tokStop, e))
+                        if r3 != 0
+                            role := r3
+                            consumed := tokStop + off3
+                bool dup = false
+                for [k, v] in lvLo
+                    if v == lo and array.get(lvHi, k) == hi
+                        dup := true
+                if not dup and array.size(lvLo) < 60
+                    array.push(lvLo, lo)
+                    array.push(lvHi, hi)
+                    array.push(lvRole, role)
+                ctxStart := math.max(ctxStart, consumed)
+            i := valid ? tokStop : aStop
+        else
+            i += 1
+
+// ───────────────────────── Disegno e avvisi ─────────────────────────
+fmt(float v) =>
+    str.tostring(v, "#.##")
+
+var array<box> boxes = array.new<box>()
+var array<line> lines = array.new<line>()
+var array<label> labels = array.new<label>()
+var table hint = table.new(position.top_right, 1, 1)
+
+float prevClose = close[1]
+
+if barstate.islast
+    for bx in boxes
+        box.delete(bx)
+    for ln in lines
+        line.delete(ln)
+    for lb in labels
+        label.delete(lb)
+    array.clear(boxes)
+    array.clear(lines)
+    array.clear(labels)
+
+    // Sessione della giornata di contrattazione a cui appartiene l'ultima candela
+    int tday = time_tradingday
+    int tStart = timestamp(tzInput, year(tday, "UTC"), month(tday, "UTC"), dayofmonth(tday, "UTC"), sesStartH, sesStartM, 0)
+    int tStop = timestamp(tzInput, year(tday, "UTC"), month(tday, "UTC"), dayofmonth(tday, "UTC"), sesEndH, sesEndM, 0)
+    if tStop <= tStart
+        tStop += 86400000
+    bool inSession = time >= tStart and time < tStop
+
+    string alertMsg = ""
+    int shown = 0
+    for [k, lo] in lvLo
+        float hi = array.get(lvHi, k)
+        int role = array.get(lvRole, k)
+        float mid = (lo + hi) / 2
+        bool far = maxDistPct > 0 and math.abs(mid - close) / close * 100 > maxDistPct
+        if not far
+            shown += 1
+            color c = role == 1 ? buyCol : role == 2 ? sellCol : role == 3 ? tgtCol : neuCol
+            string lvTxt = hi > lo ? fmt(lo) + " - " + fmt(hi) : fmt(lo)
+            string roleTxt = role == 1 ? "Buyside" : role == 2 ? "Sellside" : role == 3 ? "Target" : ""
+            if hi > lo
+                array.push(boxes, box.new(tStart, hi, tStop, lo, border_color = c, border_width = 1, bgcolor = color.new(c, fillTransp), xloc = xloc.bar_time))
+            else
+                array.push(lines, line.new(tStart, lo, tStop, lo, xloc = xloc.bar_time, color = c, width = 2))
+            string labTxt = showRole and roleTxt != "" ? lvTxt + "  " + roleTxt : lvTxt
+            array.push(labels, label.new(tStop, mid, labTxt, xloc = xloc.bar_time, color = color.new(c, 100), style = label.style_label_left, textcolor = c, size = labSize))
+            // Ingresso nel livello: la candela precedente ha chiuso fuori, questa lo tocca
+            if prevClose < lo or prevClose > hi
+                if high >= lo and low <= hi
+                    alertMsg := alertMsg + (alertMsg == "" ? "" : " | ") + lvTxt + (roleTxt != "" ? " (" + roleTxt + ")" : "")
+
+    if alertsOn and alertMsg != "" and (inSession or not alertSessOnly)
+        alert("Prezzo entrato nel livello " + alertMsg, alert.freq_once_per_bar)
+
+    if array.size(lvLo) == 0
+        table.cell(hint, 0, 0, "Nessun livello trovato: incolla il messaggio nelle impostazioni dell'indicatore.", text_color = color.white, bgcolor = color.new(#787b86, 10), text_size = size.small)
+    else if shown == 0
+        table.cell(hint, 0, 0, "Livelli trovati ma troppo lontani dal prezzo di questo grafico (vedi 'Distanza massima dal prezzo').", text_color = color.white, bgcolor = color.new(#787b86, 10), text_size = size.small)
+    else
+        table.clear(hint, 0, 0)
